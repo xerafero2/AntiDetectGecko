@@ -42,7 +42,7 @@ data class DeviceFingerprint(
                 deviceName = json.optString("deviceName", "Unknown Device"),
                 userAgent = json.optString(
                     "userAgent",
-                    "Mozilla/5.0 (Android 14; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0"
+                    "Mozilla/5.0 (Android 14; Mobile; rv:135.0) Gecko/135.0 Firefox/135.0"
                 ),
                 platform = json.optString("platform", "Linux aarch64"),
                 hardwareConcurrency = json.optInt("hardwareConcurrency", 8),

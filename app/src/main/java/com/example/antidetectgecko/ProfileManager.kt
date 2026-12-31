@@ -35,7 +35,7 @@ class ProfileManager(context: Context) {
         return DeviceFingerprint(
             profileId = id,
             deviceName = template.deviceName,
-            userAgent = firefoxAndroidUa(162),
+            userAgent = firefoxAndroidUa(135),
             platform = "Linux aarch64",
             hardwareConcurrency = template.hardwareConcurrency,
             deviceMemory = template.deviceMemory,

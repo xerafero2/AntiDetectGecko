@@ -4,7 +4,7 @@
   const FALLBACK_PROFILE = {
     profileId: "0000",
     deviceName: "Fallback Generic",
-    userAgent: "Mozilla/5.0 (Android 14; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0",
+    userAgent: "Mozilla/5.0 (Android 14; Mobile; rv:135.0) Gecko/135.0 Firefox/135.0",
     platform: "Linux aarch64",
     hardwareConcurrency: 8,
     deviceMemory: 8,
@@ -92,9 +92,11 @@
       return hookGetter(instance, prop, value);
     }
 
+    // ---------- Navigator ----------
     const navProto = typeof Navigator !== "undefined" ? Navigator.prototype : null;
     hookGetterEither(navProto, navigator, "userAgent", PROFILE.userAgent);
     hookGetterEither(navProto, navigator, "platform", PROFILE.platform);
+    hookGetterEither(navProto, navigator, "oscpu", PROFILE.platform);
     hookGetterEither(navProto, navigator, "hardwareConcurrency", PROFILE.hardwareConcurrency);
     hookGetterEither(navProto, navigator, "deviceMemory", PROFILE.deviceMemory);
     hookGetterEither(navProto, navigator, "webdriver", false);
@@ -102,6 +104,7 @@
     const appVersion = PROFILE.userAgent.replace(/^Mozilla\//, "");
     hookGetterEither(navProto, navigator, "appVersion", appVersion);
 
+    // ---------- Screen ----------
     const screenProto = typeof Screen !== "undefined" ? Screen.prototype : null;
     hookGetterEither(screenProto, screen, "width", PROFILE.screenWidth);
     hookGetterEither(screenProto, screen, "height", PROFILE.screenHeight);
@@ -110,16 +113,24 @@
     hookGetterEither(screenProto, screen, "colorDepth", 24);
     hookGetterEither(screenProto, screen, "pixelDepth", 24);
 
+    // ---------- devicePixelRatio ----------
     const winProto = typeof Window !== "undefined" ? Window.prototype : null;
     hookGetterEither(winProto, window, "devicePixelRatio", PROFILE.pixelRatio);
 
+    // ---------- WebGL ----------
     function hookWebGL(proto) {
       if (!proto || !proto.getParameter) return;
 
       const origGetParameter = proto.getParameter;
       const wrapped = function (pname) {
+        // UNMASKED_VENDOR_WEBGL
         if (pname === 37445) return PROFILE.webglVendor;
+        // UNMASKED_RENDERER_WEBGL
         if (pname === 37446) return PROFILE.webglRenderer;
+        // VENDOR
+        if (pname === 7936) return "Mozilla";
+        // RENDERER
+        if (pname === 7937) return "Mozilla";
         return origGetParameter.call(this, pname);
       };
 
@@ -134,6 +145,7 @@
       hookWebGL(WebGL2RenderingContext.prototype);
     }
 
+    // ---------- Canvas noise ----------
     function applyCanvasNoise(data, seed) {
       const limit = Math.min(data.length, 4096 * 4);
       for (let i = 0; i < limit; i += 4) {
@@ -197,6 +209,7 @@
       );
     }
 
+    // ---------- Audio ----------
     if (
       typeof AudioBuffer !== "undefined" &&
       AudioBuffer.prototype.getChannelData
@@ -227,6 +240,7 @@
       replaceMethod(AudioBuffer.prototype, "getChannelData", wrappedGetChannelData);
     }
 
+    // ---------- Intl timezone ----------
     if (typeof Intl !== "undefined" && Intl.DateTimeFormat) {
       const OrigDateTimeFormat = Intl.DateTimeFormat;
 
@@ -268,6 +282,31 @@
           wrappedResolvedOptions
         );
       }
+    }
+
+    // ---------- Block ServiceWorker registration ----------
+    // ServiceWorker tidak punya DOM, jadi content script tidak bisa inject
+    // spoofing ke dalamnya. Blokir registration agar probe SW (seperti
+    // CreepJS ServiceWorkerGlobalScope) berhenti di "unsupported" bukannya
+    // membocorkan UA/device asli.
+    if (
+      typeof ServiceWorkerContainer !== "undefined" &&
+      ServiceWorkerContainer.prototype.register
+    ) {
+      const blockedRegister = function () {
+        return Promise.reject(
+          new DOMException(
+            "ServiceWorker disabled by antidetect policy",
+            "NotSupportedError"
+          )
+        );
+      };
+      hooked.add(blockedRegister);
+      replaceMethod(
+        ServiceWorkerContainer.prototype,
+        "register",
+        blockedRegister
+      );
     }
   }
 
