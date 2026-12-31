@@ -18,7 +18,7 @@
     timezone: "Asia/Jakarta"
   };
 
-  // ── Worker scope spoof: dijalankan di dalam DedicatedWorker / SharedWorker ──
+  // ── Worker scope spoof (dijalankan di Dedicated/SharedWorker) ──
   function workerSpoof(PROFILE) {
     "use strict";
 
@@ -60,7 +60,7 @@
     hookGetterEither(navProto, nav, "deviceMemory", PROFILE.deviceMemory);
     hookGetterEither(navProto, nav, "webdriver", false);
 
-    // WebGL di worker bila tersedia (OffscreenCanvas / WebGL context)
+    // WebGL di worker (OffscreenCanvas)
     function hookWebGL(proto) {
       if (!proto || !proto.getParameter) return;
       const orig = proto.getParameter;
@@ -89,11 +89,22 @@
       Wrapped.supportedLocalesOf = Orig.supportedLocalesOf;
       hooked.add(Wrapped);
       try { Intl.DateTimeFormat = Wrapped; } catch (_) {}
+
+      if (Orig.prototype && Orig.prototype.resolvedOptions) {
+        const origResolved = Orig.prototype.resolvedOptions;
+        const wrappedResolved = function () {
+          const result = origResolved.call(this);
+          try { result.timeZone = PROFILE.timezone; } catch (_) {}
+          return result;
+        };
+        hooked.add(wrappedResolved);
+        try { Orig.prototype.resolvedOptions = wrappedResolved; } catch (_) {}
+      }
     }
   }
 
   // ── Main page spoof ──
-  function installSpoof(PROFILE) {
+  function installSpoof(PROFILE, WORKER_SPOOF_SRC) {
     "use strict";
 
     const hooked = new WeakSet();
@@ -133,7 +144,6 @@
       return hookGetter(instance, prop, value);
     }
 
-    // Expose update hook for content script (string JSON)
     window.__adUpdateProfile = function (jsonStr) {
       try {
         const p = JSON.parse(jsonStr);
@@ -162,7 +172,6 @@
     hookGetterEither(screenProto, screen, "colorDepth", 24);
     hookGetterEither(screenProto, screen, "pixelDepth", 24);
 
-    // devicePixelRatio
     const winProto = typeof Window !== "undefined" ? Window.prototype : null;
     hookGetterEither(winProto, window, "devicePixelRatio", PROFILE.pixelRatio);
 
@@ -297,25 +306,63 @@
       replaceMethod(ServiceWorkerContainer.prototype, "register", blockedRegister);
     }
 
-    // ── Worker & SharedWorker wrapper (Blob bootstrap) ──
+    // ── Track Blob URLs so we can prepend boot without importScripts ──
+    const blobMap = new Map();
+    const OrigCreateObjectURL = URL.createObjectURL;
+    const OrigRevokeObjectURL = URL.revokeObjectURL;
+
+    const WrappedCreateObjectURL = function (obj) {
+      const url = OrigCreateObjectURL.call(URL, obj);
+      try { blobMap.set(url, obj); } catch (_) {}
+      return url;
+    };
+    hooked.add(WrappedCreateObjectURL);
+    replaceMethod(URL, "createObjectURL", WrappedCreateObjectURL);
+
+    const WrappedRevokeObjectURL = function (url) {
+      try { blobMap.delete(url); } catch (_) {}
+      return OrigRevokeObjectURL.call(URL, url);
+    };
+    hooked.add(WrappedRevokeObjectURL);
+    replaceMethod(URL, "revokeObjectURL", WrappedRevokeObjectURL);
+
     function makeWorkerBootstrap() {
-      return "(" + workerSpoof.toString() + ")(" + JSON.stringify(PROFILE) + ");\n";
+      return "(" + WORKER_SPOOF_SRC + ")(" + JSON.stringify(PROFILE) + ");\n";
     }
 
+    // ── Dedicated Worker ──
     if (typeof window.Worker !== "undefined") {
       const OrigWorker = window.Worker;
       const WrappedWorker = function (url, options) {
         try {
           const abs = new URL(url, location.href).href;
           const boot = makeWorkerBootstrap();
+
+          if (abs.startsWith("blob:") && blobMap.has(abs)) {
+            const origBlob = blobMap.get(abs);
+            const newBlob = new Blob([boot, origBlob], {
+              type: origBlob.type || "application/javascript"
+            });
+            const newUrl = OrigCreateObjectURL.call(URL, newBlob);
+            const w = new OrigWorker(newUrl, options);
+            setTimeout(function () {
+              try { OrigRevokeObjectURL.call(URL, newUrl); } catch (_) {}
+            }, 10000);
+            return w;
+          }
+
           const isModule = options && options.type === "module";
           const loader = isModule
             ? "import(" + JSON.stringify(abs) + ").catch(function(e){console.error(e);});"
             : "try{importScripts(" + JSON.stringify(abs) + ");}catch(e){console.error(e);}";
-          const blob = new Blob([boot + loader], { type: "application/javascript" });
-          const blobUrl = URL.createObjectURL(blob);
+          const blob = new Blob([boot + loader], {
+            type: "application/javascript"
+          });
+          const blobUrl = OrigCreateObjectURL.call(URL, blob);
           const w = new OrigWorker(blobUrl, options);
-          setTimeout(function () { URL.revokeObjectURL(blobUrl); }, 10000);
+          setTimeout(function () {
+            try { OrigRevokeObjectURL.call(URL, blobUrl); } catch (_) {}
+          }, 10000);
           return w;
         } catch (_) {
           return new OrigWorker(url, options);
@@ -326,19 +373,38 @@
       replaceMethod(window, "Worker", WrappedWorker);
     }
 
+    // ── SharedWorker ──
     if (typeof window.SharedWorker !== "undefined") {
       const OrigSharedWorker = window.SharedWorker;
-      const cache = new Map();
+      const sharedBlobCache = new Map();
+
       const WrappedSharedWorker = function (url, options) {
         try {
           const abs = new URL(url, location.href).href;
-          let blobUrl = cache.get(abs);
+          const boot = makeWorkerBootstrap();
+
+          if (abs.startsWith("blob:") && blobMap.has(abs)) {
+            let cached = sharedBlobCache.get(abs);
+            if (!cached) {
+              const origBlob = blobMap.get(abs);
+              const newBlob = new Blob([boot, origBlob], {
+                type: origBlob.type || "application/javascript"
+              });
+              cached = OrigCreateObjectURL.call(URL, newBlob);
+              sharedBlobCache.set(abs, cached);
+            }
+            return new OrigSharedWorker(cached, options);
+          }
+
+          let blobUrl = sharedBlobCache.get(abs);
           if (!blobUrl) {
-            const boot = makeWorkerBootstrap();
-            const loader = "try{importScripts(" + JSON.stringify(abs) + ");}catch(e){console.error(e);}";
-            const blob = new Blob([boot + loader], { type: "application/javascript" });
-            blobUrl = URL.createObjectURL(blob);
-            cache.set(abs, blobUrl);
+            const loader =
+              "try{importScripts(" + JSON.stringify(abs) + ");}catch(e){console.error(e);}";
+            const blob = new Blob([boot + loader], {
+              type: "application/javascript"
+            });
+            blobUrl = OrigCreateObjectURL.call(URL, blob);
+            sharedBlobCache.set(abs, blobUrl);
           }
           return new OrigSharedWorker(blobUrl, options);
         } catch (_) {
@@ -351,10 +417,12 @@
     }
   }
 
-  // ── Sync inject ASAP (tanpa await) ──
+  // ── Sync inject ASAP, passing workerSpoof source into page world ──
   const initialProfile = Object.assign({}, FALLBACK_PROFILE);
   const pageScript =
-    "(" + installSpoof.toString() + ")(" + JSON.stringify(initialProfile) + ");";
+    "(" + installSpoof.toString() + ")(" +
+    JSON.stringify(initialProfile) + "," +
+    JSON.stringify(workerSpoof.toString()) + ");";
 
   try {
     const script = document.createElement("script");
@@ -372,7 +440,7 @@
     }
   }
 
-  // ── Async ambil profil asli lalu update objek PROFILE di page world ──
+  // ── Async update profil asli dari storage ──
   (async function () {
     async function getProfile() {
       for (let i = 0; i < 10; i++) {
