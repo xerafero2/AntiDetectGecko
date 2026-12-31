@@ -18,31 +18,63 @@
     timezone: "Asia/Jakarta"
   };
 
-  // ── Worker scope spoof (dijalankan di Dedicated/SharedWorker) ──
+  const TZ_INFO = {
+    "Asia/Jakarta": { offset: -420, name: "Western Indonesia Time" },
+    "Asia/Tokyo": { offset: -540, name: "Japan Standard Time" },
+    "Asia/Singapore": { offset: -480, name: "Singapore Standard Time" },
+    "America/New_York": { offset: 300, name: "Eastern Standard Time" },
+    "Europe/London": { offset: 0, name: "Greenwich Mean Time" },
+    "Europe/Berlin": { offset: -60, name: "Central European Standard Time" }
+  };
+
+  // ── Worker scope spoof ──
   function workerSpoof(PROFILE) {
     "use strict";
 
     const hooked = new WeakSet();
-    const origToString = Function.prototype.toString;
+    const origFnToString = Function.prototype.toString;
     Function.prototype.toString = function () {
       if (hooked.has(this)) return "function () { [native code] }";
-      return origToString.call(this);
+      return origFnToString.call(this);
     };
     hooked.add(Function.prototype.toString);
 
-    function hookGetter(obj, prop, value) {
+    function replaceMethod(obj, name, fn) {
       if (!obj) return false;
       try {
-        const getter = function () { return value; };
+        Object.defineProperty(obj, name, {
+          value: fn,
+          configurable: true,
+          writable: true,
+          enumerable: true
+        });
+        return true;
+      } catch (_) {
+        try { obj[name] = fn; return true; } catch (_) { return false; }
+      }
+    }
+
+    function hookGetter(obj, prop, getterFn) {
+      if (!obj) return false;
+      try {
+        const getter = function () {
+          try {
+            return typeof getterFn === "function" ? getterFn() : getterFn;
+          } catch (_) { return undefined; }
+        };
         hooked.add(getter);
-        Object.defineProperty(obj, prop, { get: getter, configurable: true });
+        Object.defineProperty(obj, prop, {
+          get: getter,
+          configurable: true,
+          enumerable: true
+        });
         return true;
       } catch (_) { return false; }
     }
 
-    function hookGetterEither(proto, instance, prop, value) {
-      if (hookGetter(proto, prop, value)) return true;
-      return hookGetter(instance, prop, value);
+    function hookGetterEither(proto, instance, prop, getterFn) {
+      if (hookGetter(proto, prop, getterFn)) return true;
+      return hookGetter(instance, prop, getterFn);
     }
 
     const navProto =
@@ -51,16 +83,17 @@
       null;
     const nav = (typeof self !== "undefined" && self.navigator) || null;
 
-    hookGetterEither(navProto, nav, "userAgent", PROFILE.userAgent);
-    hookGetterEither(navProto, nav, "appVersion",
-      PROFILE.userAgent.replace(/^Mozilla\//, ""));
-    hookGetterEither(navProto, nav, "platform", PROFILE.platform);
-    hookGetterEither(navProto, nav, "oscpu", PROFILE.platform);
-    hookGetterEither(navProto, nav, "hardwareConcurrency", PROFILE.hardwareConcurrency);
-    hookGetterEither(navProto, nav, "deviceMemory", PROFILE.deviceMemory);
-    hookGetterEither(navProto, nav, "webdriver", false);
+    hookGetterEither(navProto, nav, "userAgent", function () { return PROFILE.userAgent; });
+    hookGetterEither(navProto, nav, "appVersion", function () {
+      return PROFILE.userAgent.replace(/^Mozilla\//, "");
+    });
+    hookGetterEither(navProto, nav, "platform", function () { return PROFILE.platform; });
+    hookGetterEither(navProto, nav, "oscpu", function () { return PROFILE.platform; });
+    hookGetterEither(navProto, nav, "hardwareConcurrency", function () { return PROFILE.hardwareConcurrency; });
+    hookGetterEither(navProto, nav, "deviceMemory", function () { return PROFILE.deviceMemory; });
+    hookGetterEither(navProto, nav, "webdriver", function () { return false; });
 
-    // WebGL di worker (OffscreenCanvas)
+    // WebGL
     function hookWebGL(proto) {
       if (!proto || !proto.getParameter) return;
       const orig = proto.getParameter;
@@ -72,7 +105,7 @@
         return orig.call(this, pname);
       };
       hooked.add(wrapped);
-      try { proto.getParameter = wrapped; } catch (_) {}
+      replaceMethod(proto, "getParameter", wrapped);
     }
     if (typeof WebGLRenderingContext !== "undefined") hookWebGL(WebGLRenderingContext.prototype);
     if (typeof WebGL2RenderingContext !== "undefined") hookWebGL(WebGL2RenderingContext.prototype);
@@ -98,8 +131,45 @@
           return result;
         };
         hooked.add(wrappedResolved);
-        try { Orig.prototype.resolvedOptions = wrappedResolved; } catch (_) {}
+        replaceMethod(Orig.prototype, "resolvedOptions", wrappedResolved);
       }
+    }
+
+    // Date timezone offset + string
+    if (typeof Date !== "undefined" && Date.prototype) {
+      const origGTO = Date.prototype.getTimezoneOffset;
+      const wrappedGTO = function () {
+        const info = TZ_INFO[PROFILE.timezone];
+        return info ? info.offset : origGTO.call(this);
+      };
+      hooked.add(wrappedGTO);
+      replaceMethod(Date.prototype, "getTimezoneOffset", wrappedGTO);
+
+      function makeGmtString(info) {
+        const sign = info.offset <= 0 ? "+" : "-";
+        const abs = Math.abs(info.offset);
+        const hh = String(Math.floor(abs / 60)).padStart(2, "0");
+        const mm = String(abs % 60).padStart(2, "0");
+        return "GMT" + sign + hh + mm + " (" + info.name + ")";
+      }
+
+      const origDateToString = Date.prototype.toString;
+      const wrappedDateToString = function () {
+        const info = TZ_INFO[PROFILE.timezone];
+        if (!info) return origDateToString.call(this);
+        return origDateToString.call(this).replace(/GMT[+-]\d{4} \([^)]+\)/, makeGmtString(info));
+      };
+      hooked.add(wrappedDateToString);
+      replaceMethod(Date.prototype, "toString", wrappedDateToString);
+
+      const origTimeString = Date.prototype.toTimeString;
+      const wrappedTimeString = function () {
+        const info = TZ_INFO[PROFILE.timezone];
+        if (!info) return origTimeString.call(this);
+        return origTimeString.call(this).replace(/GMT[+-]\d{4} \([^)]+\)/, makeGmtString(info));
+      };
+      hooked.add(wrappedTimeString);
+      replaceMethod(Date.prototype, "toTimeString", wrappedTimeString);
     }
   }
 
@@ -108,10 +178,10 @@
     "use strict";
 
     const hooked = new WeakSet();
-    const origToString = Function.prototype.toString;
+    const origFnToString = Function.prototype.toString;
     Function.prototype.toString = function () {
       if (hooked.has(this)) return "function () { [native code] }";
-      return origToString.call(this);
+      return origFnToString.call(this);
     };
     hooked.add(Function.prototype.toString);
 
@@ -121,7 +191,8 @@
         Object.defineProperty(obj, name, {
           value: fn,
           configurable: true,
-          writable: true
+          writable: true,
+          enumerable: true
         });
         return true;
       } catch (_) {
@@ -129,19 +200,27 @@
       }
     }
 
-    function hookGetter(obj, prop, value) {
+    function hookGetter(obj, prop, getterFn) {
       if (!obj) return false;
       try {
-        const getter = function () { return value; };
+        const getter = function () {
+          try {
+            return typeof getterFn === "function" ? getterFn() : getterFn;
+          } catch (_) { return undefined; }
+        };
         hooked.add(getter);
-        Object.defineProperty(obj, prop, { get: getter, configurable: true });
+        Object.defineProperty(obj, prop, {
+          get: getter,
+          configurable: true,
+          enumerable: true
+        });
         return true;
       } catch (_) { return false; }
     }
 
-    function hookGetterEither(proto, instance, prop, value) {
-      if (hookGetter(proto, prop, value)) return true;
-      return hookGetter(instance, prop, value);
+    function hookGetterEither(proto, instance, prop, getterFn) {
+      if (hookGetter(proto, prop, getterFn)) return true;
+      return hookGetter(instance, prop, getterFn);
     }
 
     window.__adUpdateProfile = function (jsonStr) {
@@ -151,29 +230,30 @@
       } catch (_) {}
     };
 
-    // Navigator
+    // Navigator (dynamic getters)
     const navProto = typeof Navigator !== "undefined" ? Navigator.prototype : null;
-    hookGetterEither(navProto, navigator, "userAgent", PROFILE.userAgent);
-    hookGetterEither(navProto, navigator, "platform", PROFILE.platform);
-    hookGetterEither(navProto, navigator, "oscpu", PROFILE.platform);
-    hookGetterEither(navProto, navigator, "hardwareConcurrency", PROFILE.hardwareConcurrency);
-    hookGetterEither(navProto, navigator, "deviceMemory", PROFILE.deviceMemory);
-    hookGetterEither(navProto, navigator, "webdriver", false);
-
-    const appVersion = PROFILE.userAgent.replace(/^Mozilla\//, "");
-    hookGetterEither(navProto, navigator, "appVersion", appVersion);
+    hookGetterEither(navProto, navigator, "userAgent", function () { return PROFILE.userAgent; });
+    hookGetterEither(navProto, navigator, "platform", function () { return PROFILE.platform; });
+    hookGetterEither(navProto, navigator, "oscpu", function () { return PROFILE.platform; });
+    hookGetterEither(navProto, navigator, "hardwareConcurrency", function () { return PROFILE.hardwareConcurrency; });
+    hookGetterEither(navProto, navigator, "deviceMemory", function () { return PROFILE.deviceMemory; });
+    hookGetterEither(navProto, navigator, "webdriver", function () { return false; });
+    hookGetterEither(navProto, navigator, "appVersion", function () {
+      return PROFILE.userAgent.replace(/^Mozilla\//, "");
+    });
 
     // Screen
     const screenProto = typeof Screen !== "undefined" ? Screen.prototype : null;
-    hookGetterEither(screenProto, screen, "width", PROFILE.screenWidth);
-    hookGetterEither(screenProto, screen, "height", PROFILE.screenHeight);
-    hookGetterEither(screenProto, screen, "availWidth", PROFILE.screenWidth);
-    hookGetterEither(screenProto, screen, "availHeight", PROFILE.screenHeight);
-    hookGetterEither(screenProto, screen, "colorDepth", 24);
-    hookGetterEither(screenProto, screen, "pixelDepth", 24);
+    hookGetterEither(screenProto, screen, "width", function () { return PROFILE.screenWidth; });
+    hookGetterEither(screenProto, screen, "height", function () { return PROFILE.screenHeight; });
+    hookGetterEither(screenProto, screen, "availWidth", function () { return PROFILE.screenWidth; });
+    hookGetterEither(screenProto, screen, "availHeight", function () { return PROFILE.screenHeight; });
+    hookGetterEither(screenProto, screen, "colorDepth", function () { return 24; });
+    hookGetterEither(screenProto, screen, "pixelDepth", function () { return 24; });
 
+    // devicePixelRatio
     const winProto = typeof Window !== "undefined" ? Window.prototype : null;
-    hookGetterEither(winProto, window, "devicePixelRatio", PROFILE.pixelRatio);
+    hookGetterEither(winProto, window, "devicePixelRatio", function () { return PROFILE.pixelRatio; });
 
     // WebGL
     function hookWebGL(proto) {
@@ -206,8 +286,7 @@
       }
     }
 
-    if (typeof HTMLCanvasElement !== "undefined" &&
-        HTMLCanvasElement.prototype.toDataURL) {
+    if (typeof HTMLCanvasElement !== "undefined" && HTMLCanvasElement.prototype.toDataURL) {
       const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
       const wrappedToDataURL = function (type, quality) {
         try {
@@ -229,23 +308,19 @@
       replaceMethod(HTMLCanvasElement.prototype, "toDataURL", wrappedToDataURL);
     }
 
-    if (typeof CanvasRenderingContext2D !== "undefined" &&
-        CanvasRenderingContext2D.prototype.getImageData) {
+    if (typeof CanvasRenderingContext2D !== "undefined" && CanvasRenderingContext2D.prototype.getImageData) {
       const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
       const wrappedGetImageData = function (sx, sy, sw, sh) {
         const imageData = origGetImageData.call(this, sx, sy, sw, sh);
-        applyCanvasNoise(imageData.data,
-          PROFILE.canvasSeed + sx * 0.001 + sy * 0.001);
+        applyCanvasNoise(imageData.data, PROFILE.canvasSeed + sx * 0.001 + sy * 0.001);
         return imageData;
       };
       hooked.add(wrappedGetImageData);
-      replaceMethod(CanvasRenderingContext2D.prototype,
-        "getImageData", wrappedGetImageData);
+      replaceMethod(CanvasRenderingContext2D.prototype, "getImageData", wrappedGetImageData);
     }
 
     // Audio
-    if (typeof AudioBuffer !== "undefined" &&
-        AudioBuffer.prototype.getChannelData) {
+    if (typeof AudioBuffer !== "undefined" && AudioBuffer.prototype.getChannelData) {
       const origGetChannelData = AudioBuffer.prototype.getChannelData;
       const processedBuffers = new WeakSet();
       const wrappedGetChannelData = function (channel) {
@@ -253,9 +328,7 @@
         if (!processedBuffers.has(this)) {
           processedBuffers.add(this);
           for (let i = 0; i < data.length; i++) {
-            const n = Math.sin(
-              PROFILE.audioSeed * 12.9898 + channel * 78.233 + i * 37.719
-            ) * 43758.5453;
+            const n = Math.sin(PROFILE.audioSeed * 12.9898 + channel * 78.233 + i * 37.719) * 43758.5453;
             data[i] += ((n - Math.floor(n)) * 2 - 1) * 1e-7;
           }
         }
@@ -269,19 +342,15 @@
     if (typeof Intl !== "undefined" && Intl.DateTimeFormat) {
       const OrigDateTimeFormat = Intl.DateTimeFormat;
       const WrappedDateTimeFormat = function (locales, options) {
-        const opts = Object.assign({}, options, {
-          timeZone: PROFILE.timezone
-        });
+        const opts = Object.assign({}, options, { timeZone: PROFILE.timezone });
         return new OrigDateTimeFormat(locales, opts);
       };
       WrappedDateTimeFormat.prototype = OrigDateTimeFormat.prototype;
-      WrappedDateTimeFormat.supportedLocalesOf =
-        OrigDateTimeFormat.supportedLocalesOf;
+      WrappedDateTimeFormat.supportedLocalesOf = OrigDateTimeFormat.supportedLocalesOf;
       hooked.add(WrappedDateTimeFormat);
       try { Intl.DateTimeFormat = WrappedDateTimeFormat; } catch (_) {}
 
-      if (OrigDateTimeFormat.prototype &&
-          OrigDateTimeFormat.prototype.resolvedOptions) {
+      if (OrigDateTimeFormat.prototype && OrigDateTimeFormat.prototype.resolvedOptions) {
         const origResolvedOptions = OrigDateTimeFormat.prototype.resolvedOptions;
         const wrappedResolvedOptions = function () {
           const result = origResolvedOptions.call(this);
@@ -289,14 +358,49 @@
           return result;
         };
         hooked.add(wrappedResolvedOptions);
-        replaceMethod(OrigDateTimeFormat.prototype,
-          "resolvedOptions", wrappedResolvedOptions);
+        replaceMethod(OrigDateTimeFormat.prototype, "resolvedOptions", wrappedResolvedOptions);
       }
     }
 
-    // Block ServiceWorker registration
-    if (typeof ServiceWorkerContainer !== "undefined" &&
-        ServiceWorkerContainer.prototype.register) {
+    // Date timezone offset + string
+    if (typeof Date !== "undefined" && Date.prototype) {
+      const origGTO = Date.prototype.getTimezoneOffset;
+      const wrappedGTO = function () {
+        const info = TZ_INFO[PROFILE.timezone];
+        return info ? info.offset : origGTO.call(this);
+      };
+      hooked.add(wrappedGTO);
+      replaceMethod(Date.prototype, "getTimezoneOffset", wrappedGTO);
+
+      function makeGmtString(info) {
+        const sign = info.offset <= 0 ? "+" : "-";
+        const abs = Math.abs(info.offset);
+        const hh = String(Math.floor(abs / 60)).padStart(2, "0");
+        const mm = String(abs % 60).padStart(2, "0");
+        return "GMT" + sign + hh + mm + " (" + info.name + ")";
+      }
+
+      const origDateToString = Date.prototype.toString;
+      const wrappedDateToString = function () {
+        const info = TZ_INFO[PROFILE.timezone];
+        if (!info) return origDateToString.call(this);
+        return origDateToString.call(this).replace(/GMT[+-]\d{4} \([^)]+\)/, makeGmtString(info));
+      };
+      hooked.add(wrappedDateToString);
+      replaceMethod(Date.prototype, "toString", wrappedDateToString);
+
+      const origTimeString = Date.prototype.toTimeString;
+      const wrappedTimeString = function () {
+        const info = TZ_INFO[PROFILE.timezone];
+        if (!info) return origTimeString.call(this);
+        return origTimeString.call(this).replace(/GMT[+-]\d{4} \([^)]+\)/, makeGmtString(info));
+      };
+      hooked.add(wrappedTimeString);
+      replaceMethod(Date.prototype, "toTimeString", wrappedTimeString);
+    }
+
+    // Block ServiceWorker
+    if (typeof ServiceWorkerContainer !== "undefined" && ServiceWorkerContainer.prototype.register) {
       const blockedRegister = function () {
         return Promise.reject(new DOMException(
           "ServiceWorker disabled by antidetect policy", "NotSupportedError"
@@ -306,7 +410,7 @@
       replaceMethod(ServiceWorkerContainer.prototype, "register", blockedRegister);
     }
 
-    // ── Track Blob URLs so we can prepend boot without importScripts ──
+    // Blob map for Worker/SharedWorker bootstrap
     const blobMap = new Map();
     const OrigCreateObjectURL = URL.createObjectURL;
     const OrigRevokeObjectURL = URL.revokeObjectURL;
@@ -330,7 +434,7 @@
       return "(" + WORKER_SPOOF_SRC + ")(" + JSON.stringify(PROFILE) + ");\n";
     }
 
-    // ── Dedicated Worker ──
+    // Dedicated Worker
     if (typeof window.Worker !== "undefined") {
       const OrigWorker = window.Worker;
       const WrappedWorker = function (url, options) {
@@ -355,9 +459,7 @@
           const loader = isModule
             ? "import(" + JSON.stringify(abs) + ").catch(function(e){console.error(e);});"
             : "try{importScripts(" + JSON.stringify(abs) + ");}catch(e){console.error(e);}";
-          const blob = new Blob([boot + loader], {
-            type: "application/javascript"
-          });
+          const blob = new Blob([boot + loader], { type: "application/javascript" });
           const blobUrl = OrigCreateObjectURL.call(URL, blob);
           const w = new OrigWorker(blobUrl, options);
           setTimeout(function () {
@@ -373,7 +475,7 @@
       replaceMethod(window, "Worker", WrappedWorker);
     }
 
-    // ── SharedWorker ──
+    // SharedWorker
     if (typeof window.SharedWorker !== "undefined") {
       const OrigSharedWorker = window.SharedWorker;
       const sharedBlobCache = new Map();
@@ -398,11 +500,8 @@
 
           let blobUrl = sharedBlobCache.get(abs);
           if (!blobUrl) {
-            const loader =
-              "try{importScripts(" + JSON.stringify(abs) + ");}catch(e){console.error(e);}";
-            const blob = new Blob([boot + loader], {
-              type: "application/javascript"
-            });
+            const loader = "try{importScripts(" + JSON.stringify(abs) + ");}catch(e){console.error(e);}";
+            const blob = new Blob([boot + loader], { type: "application/javascript" });
             blobUrl = OrigCreateObjectURL.call(URL, blob);
             sharedBlobCache.set(abs, blobUrl);
           }
@@ -417,7 +516,7 @@
     }
   }
 
-  // ── Sync inject ASAP, passing workerSpoof source into page world ──
+  // Sync inject ASAP
   const initialProfile = Object.assign({}, FALLBACK_PROFILE);
   const pageScript =
     "(" + installSpoof.toString() + ")(" +
@@ -440,7 +539,7 @@
     }
   }
 
-  // ── Async update profil asli dari storage ──
+  // Async update profile
   (async function () {
     async function getProfile() {
       for (let i = 0; i < 10; i++) {
