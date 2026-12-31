@@ -36,5 +36,5 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
 
     // GeckoView stabil dari Maven Mozilla
-    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:162.0.20261218144139")
+    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:135.0.20250216192613")
 }
