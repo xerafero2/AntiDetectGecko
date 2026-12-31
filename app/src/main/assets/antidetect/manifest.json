@@ -1,0 +1,31 @@
+{
+  "manifest_version": 2,
+  "name": "Antidetect Fingerprint",
+  "version": "1.0",
+  "description": "Deterministic fingerprint spoofing for GeckoView.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "antidetect@custom.local"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "permissions": [
+    "nativeMessaging",
+    "geckoViewAddons",
+    "webRequest",
+    "webRequestBlocking",
+    "<all_urls>",
+    "storage"
+  ]
+}
