@@ -42,7 +42,7 @@ class MainActivity : AppCompatActivity() {
 
         val runtimeSettings = GeckoRuntimeSettings.Builder()
             .aboutConfigEnabled(false)
-            .configFilePath(prefsFile)
+            .configFilePath(prefsFile.absolutePath)
             .build()
         runtime = GeckoRuntime.create(applicationContext, runtimeSettings)
 
