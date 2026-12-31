@@ -65,7 +65,7 @@ class MainActivity : AppCompatActivity() {
             .accept(
                 { ext ->
                     extension = ext
-                    ext.setMessageDelegate(
+                    ext?.setMessageDelegate(
                         object : WebExtension.MessageDelegate {
                             override fun onConnect(port: WebExtension.Port) {
                                 this@MainActivity.port = port
