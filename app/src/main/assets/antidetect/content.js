@@ -1,4 +1,4 @@
-(async function () {
+(function () {
   "use strict";
 
   const FALLBACK_PROFILE = {
@@ -18,35 +18,88 @@
     timezone: "Asia/Jakarta"
   };
 
-  async function getProfile() {
-    for (let i = 0; i < 10; i++) {
-      try {
-        const res = await browser.storage.local.get("fp");
-        if (res && res.fp) return res.fp;
-      } catch (_) {}
+  // ── Worker scope spoof: dijalankan di dalam DedicatedWorker / SharedWorker ──
+  function workerSpoof(PROFILE) {
+    "use strict";
 
-      try {
-        const p = await browser.runtime.sendMessage({ type: "GET_PROFILE" });
-        if (p) return p;
-      } catch (_) {}
+    const hooked = new WeakSet();
+    const origToString = Function.prototype.toString;
+    Function.prototype.toString = function () {
+      if (hooked.has(this)) return "function () { [native code] }";
+      return origToString.call(this);
+    };
+    hooked.add(Function.prototype.toString);
 
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    function hookGetter(obj, prop, value) {
+      if (!obj) return false;
+      try {
+        const getter = function () { return value; };
+        hooked.add(getter);
+        Object.defineProperty(obj, prop, { get: getter, configurable: true });
+        return true;
+      } catch (_) { return false; }
     }
-    return null;
+
+    function hookGetterEither(proto, instance, prop, value) {
+      if (hookGetter(proto, prop, value)) return true;
+      return hookGetter(instance, prop, value);
+    }
+
+    const navProto =
+      (typeof WorkerNavigator !== "undefined" && WorkerNavigator.prototype) ||
+      (typeof Navigator !== "undefined" && Navigator.prototype) ||
+      null;
+    const nav = (typeof self !== "undefined" && self.navigator) || null;
+
+    hookGetterEither(navProto, nav, "userAgent", PROFILE.userAgent);
+    hookGetterEither(navProto, nav, "appVersion",
+      PROFILE.userAgent.replace(/^Mozilla\//, ""));
+    hookGetterEither(navProto, nav, "platform", PROFILE.platform);
+    hookGetterEither(navProto, nav, "oscpu", PROFILE.platform);
+    hookGetterEither(navProto, nav, "hardwareConcurrency", PROFILE.hardwareConcurrency);
+    hookGetterEither(navProto, nav, "deviceMemory", PROFILE.deviceMemory);
+    hookGetterEither(navProto, nav, "webdriver", false);
+
+    // WebGL di worker bila tersedia (OffscreenCanvas / WebGL context)
+    function hookWebGL(proto) {
+      if (!proto || !proto.getParameter) return;
+      const orig = proto.getParameter;
+      const wrapped = function (pname) {
+        if (pname === 37445) return PROFILE.webglVendor;
+        if (pname === 37446) return PROFILE.webglRenderer;
+        if (pname === 7936) return "Mozilla";
+        if (pname === 7937) return "Mozilla";
+        return orig.call(this, pname);
+      };
+      hooked.add(wrapped);
+      try { proto.getParameter = wrapped; } catch (_) {}
+    }
+    if (typeof WebGLRenderingContext !== "undefined") hookWebGL(WebGLRenderingContext.prototype);
+    if (typeof WebGL2RenderingContext !== "undefined") hookWebGL(WebGL2RenderingContext.prototype);
+
+    // Intl timezone
+    if (typeof Intl !== "undefined" && Intl.DateTimeFormat) {
+      const Orig = Intl.DateTimeFormat;
+      const Wrapped = function (locales, options) {
+        return new Orig(locales, Object.assign({}, options, {
+          timeZone: PROFILE.timezone
+        }));
+      };
+      Wrapped.prototype = Orig.prototype;
+      Wrapped.supportedLocalesOf = Orig.supportedLocalesOf;
+      hooked.add(Wrapped);
+      try { Intl.DateTimeFormat = Wrapped; } catch (_) {}
+    }
   }
 
-  const profile = (await getProfile()) || FALLBACK_PROFILE;
-
+  // ── Main page spoof ──
   function installSpoof(PROFILE) {
     "use strict";
 
     const hooked = new WeakSet();
     const origToString = Function.prototype.toString;
-
     Function.prototype.toString = function () {
-      if (hooked.has(this)) {
-        return "function () { [native code] }";
-      }
+      if (hooked.has(this)) return "function () { [native code] }";
       return origToString.call(this);
     };
     hooked.add(Function.prototype.toString);
@@ -61,30 +114,18 @@
         });
         return true;
       } catch (_) {
-        try {
-          obj[name] = fn;
-          return true;
-        } catch (_) {
-          return false;
-        }
+        try { obj[name] = fn; return true; } catch (_) { return false; }
       }
     }
 
     function hookGetter(obj, prop, value) {
       if (!obj) return false;
       try {
-        const getter = function () {
-          return value;
-        };
+        const getter = function () { return value; };
         hooked.add(getter);
-        Object.defineProperty(obj, prop, {
-          get: getter,
-          configurable: true
-        });
+        Object.defineProperty(obj, prop, { get: getter, configurable: true });
         return true;
-      } catch (_) {
-        return false;
-      }
+      } catch (_) { return false; }
     }
 
     function hookGetterEither(proto, instance, prop, value) {
@@ -92,7 +133,15 @@
       return hookGetter(instance, prop, value);
     }
 
-    // ---------- Navigator ----------
+    // Expose update hook for content script (string JSON)
+    window.__adUpdateProfile = function (jsonStr) {
+      try {
+        const p = JSON.parse(jsonStr);
+        Object.assign(PROFILE, p);
+      } catch (_) {}
+    };
+
+    // Navigator
     const navProto = typeof Navigator !== "undefined" ? Navigator.prototype : null;
     hookGetterEither(navProto, navigator, "userAgent", PROFILE.userAgent);
     hookGetterEither(navProto, navigator, "platform", PROFILE.platform);
@@ -104,7 +153,7 @@
     const appVersion = PROFILE.userAgent.replace(/^Mozilla\//, "");
     hookGetterEither(navProto, navigator, "appVersion", appVersion);
 
-    // ---------- Screen ----------
+    // Screen
     const screenProto = typeof Screen !== "undefined" ? Screen.prototype : null;
     hookGetterEither(screenProto, screen, "width", PROFILE.screenWidth);
     hookGetterEither(screenProto, screen, "height", PROFILE.screenHeight);
@@ -113,31 +162,24 @@
     hookGetterEither(screenProto, screen, "colorDepth", 24);
     hookGetterEither(screenProto, screen, "pixelDepth", 24);
 
-    // ---------- devicePixelRatio ----------
+    // devicePixelRatio
     const winProto = typeof Window !== "undefined" ? Window.prototype : null;
     hookGetterEither(winProto, window, "devicePixelRatio", PROFILE.pixelRatio);
 
-    // ---------- WebGL ----------
+    // WebGL
     function hookWebGL(proto) {
       if (!proto || !proto.getParameter) return;
-
       const origGetParameter = proto.getParameter;
       const wrapped = function (pname) {
-        // UNMASKED_VENDOR_WEBGL
         if (pname === 37445) return PROFILE.webglVendor;
-        // UNMASKED_RENDERER_WEBGL
         if (pname === 37446) return PROFILE.webglRenderer;
-        // VENDOR
         if (pname === 7936) return "Mozilla";
-        // RENDERER
         if (pname === 7937) return "Mozilla";
         return origGetParameter.call(this, pname);
       };
-
       hooked.add(wrapped);
       replaceMethod(proto, "getParameter", wrapped);
     }
-
     if (typeof WebGLRenderingContext !== "undefined") {
       hookWebGL(WebGLRenderingContext.prototype);
     }
@@ -145,7 +187,7 @@
       hookWebGL(WebGL2RenderingContext.prototype);
     }
 
-    // ---------- Canvas noise ----------
+    // Canvas noise
     function applyCanvasNoise(data, seed) {
       const limit = Math.min(data.length, 4096 * 4);
       for (let i = 0; i < limit; i += 4) {
@@ -155,162 +197,164 @@
       }
     }
 
-    if (
-      typeof HTMLCanvasElement !== "undefined" &&
-      HTMLCanvasElement.prototype.toDataURL
-    ) {
+    if (typeof HTMLCanvasElement !== "undefined" &&
+        HTMLCanvasElement.prototype.toDataURL) {
       const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
-
       const wrappedToDataURL = function (type, quality) {
         try {
           const clone = document.createElement("canvas");
           clone.width = this.width;
           clone.height = this.height;
-
           const ctx = clone.getContext("2d");
           if (!ctx) return origToDataURL.call(this, type, quality);
-
           ctx.drawImage(this, 0, 0);
-
           const imageData = ctx.getImageData(0, 0, clone.width, clone.height);
           applyCanvasNoise(imageData.data, PROFILE.canvasSeed);
           ctx.putImageData(imageData, 0, 0);
-
           return origToDataURL.call(clone, type, quality);
         } catch (_) {
           return origToDataURL.call(this, type, quality);
         }
       };
-
       hooked.add(wrappedToDataURL);
       replaceMethod(HTMLCanvasElement.prototype, "toDataURL", wrappedToDataURL);
     }
 
-    if (
-      typeof CanvasRenderingContext2D !== "undefined" &&
-      CanvasRenderingContext2D.prototype.getImageData
-    ) {
+    if (typeof CanvasRenderingContext2D !== "undefined" &&
+        CanvasRenderingContext2D.prototype.getImageData) {
       const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
-
       const wrappedGetImageData = function (sx, sy, sw, sh) {
         const imageData = origGetImageData.call(this, sx, sy, sw, sh);
-        applyCanvasNoise(
-          imageData.data,
-          PROFILE.canvasSeed + sx * 0.001 + sy * 0.001
-        );
+        applyCanvasNoise(imageData.data,
+          PROFILE.canvasSeed + sx * 0.001 + sy * 0.001);
         return imageData;
       };
-
       hooked.add(wrappedGetImageData);
-      replaceMethod(
-        CanvasRenderingContext2D.prototype,
-        "getImageData",
-        wrappedGetImageData
-      );
+      replaceMethod(CanvasRenderingContext2D.prototype,
+        "getImageData", wrappedGetImageData);
     }
 
-    // ---------- Audio ----------
-    if (
-      typeof AudioBuffer !== "undefined" &&
-      AudioBuffer.prototype.getChannelData
-    ) {
+    // Audio
+    if (typeof AudioBuffer !== "undefined" &&
+        AudioBuffer.prototype.getChannelData) {
       const origGetChannelData = AudioBuffer.prototype.getChannelData;
       const processedBuffers = new WeakSet();
-
       const wrappedGetChannelData = function (channel) {
         const data = origGetChannelData.call(this, channel);
-
         if (!processedBuffers.has(this)) {
           processedBuffers.add(this);
           for (let i = 0; i < data.length; i++) {
-            const n =
-              Math.sin(
-                PROFILE.audioSeed * 12.9898 +
-                  channel * 78.233 +
-                  i * 37.719
-              ) * 43758.5453;
+            const n = Math.sin(
+              PROFILE.audioSeed * 12.9898 + channel * 78.233 + i * 37.719
+            ) * 43758.5453;
             data[i] += ((n - Math.floor(n)) * 2 - 1) * 1e-7;
           }
         }
-
         return data;
       };
-
       hooked.add(wrappedGetChannelData);
       replaceMethod(AudioBuffer.prototype, "getChannelData", wrappedGetChannelData);
     }
 
-    // ---------- Intl timezone ----------
+    // Intl timezone
     if (typeof Intl !== "undefined" && Intl.DateTimeFormat) {
       const OrigDateTimeFormat = Intl.DateTimeFormat;
-
       const WrappedDateTimeFormat = function (locales, options) {
         const opts = Object.assign({}, options, {
           timeZone: PROFILE.timezone
         });
         return new OrigDateTimeFormat(locales, opts);
       };
-
       WrappedDateTimeFormat.prototype = OrigDateTimeFormat.prototype;
       WrappedDateTimeFormat.supportedLocalesOf =
         OrigDateTimeFormat.supportedLocalesOf;
-
       hooked.add(WrappedDateTimeFormat);
-      try {
-        Intl.DateTimeFormat = WrappedDateTimeFormat;
-      } catch (_) {}
+      try { Intl.DateTimeFormat = WrappedDateTimeFormat; } catch (_) {}
 
-      if (
-        OrigDateTimeFormat.prototype &&
-        OrigDateTimeFormat.prototype.resolvedOptions
-      ) {
-        const origResolvedOptions =
-          OrigDateTimeFormat.prototype.resolvedOptions;
-
+      if (OrigDateTimeFormat.prototype &&
+          OrigDateTimeFormat.prototype.resolvedOptions) {
+        const origResolvedOptions = OrigDateTimeFormat.prototype.resolvedOptions;
         const wrappedResolvedOptions = function () {
           const result = origResolvedOptions.call(this);
-          try {
-            result.timeZone = PROFILE.timezone;
-          } catch (_) {}
+          try { result.timeZone = PROFILE.timezone; } catch (_) {}
           return result;
         };
-
         hooked.add(wrappedResolvedOptions);
-        replaceMethod(
-          OrigDateTimeFormat.prototype,
-          "resolvedOptions",
-          wrappedResolvedOptions
-        );
+        replaceMethod(OrigDateTimeFormat.prototype,
+          "resolvedOptions", wrappedResolvedOptions);
       }
     }
 
-    // ---------- Block ServiceWorker registration ----------
-    // ServiceWorker tidak punya DOM, jadi content script tidak bisa inject
-    // spoofing ke dalamnya. Blokir registration agar probe SW (seperti
-    // CreepJS ServiceWorkerGlobalScope) berhenti di "unsupported" bukannya
-    // membocorkan UA/device asli.
-    if (
-      typeof ServiceWorkerContainer !== "undefined" &&
-      ServiceWorkerContainer.prototype.register
-    ) {
+    // Block ServiceWorker registration
+    if (typeof ServiceWorkerContainer !== "undefined" &&
+        ServiceWorkerContainer.prototype.register) {
       const blockedRegister = function () {
-        return Promise.reject(
-          new DOMException(
-            "ServiceWorker disabled by antidetect policy",
-            "NotSupportedError"
-          )
-        );
+        return Promise.reject(new DOMException(
+          "ServiceWorker disabled by antidetect policy", "NotSupportedError"
+        ));
       };
       hooked.add(blockedRegister);
-      replaceMethod(
-        ServiceWorkerContainer.prototype,
-        "register",
-        blockedRegister
-      );
+      replaceMethod(ServiceWorkerContainer.prototype, "register", blockedRegister);
+    }
+
+    // ── Worker & SharedWorker wrapper (Blob bootstrap) ──
+    function makeWorkerBootstrap() {
+      return "(" + workerSpoof.toString() + ")(" + JSON.stringify(PROFILE) + ");\n";
+    }
+
+    if (typeof window.Worker !== "undefined") {
+      const OrigWorker = window.Worker;
+      const WrappedWorker = function (url, options) {
+        try {
+          const abs = new URL(url, location.href).href;
+          const boot = makeWorkerBootstrap();
+          const isModule = options && options.type === "module";
+          const loader = isModule
+            ? "import(" + JSON.stringify(abs) + ").catch(function(e){console.error(e);});"
+            : "try{importScripts(" + JSON.stringify(abs) + ");}catch(e){console.error(e);}";
+          const blob = new Blob([boot + loader], { type: "application/javascript" });
+          const blobUrl = URL.createObjectURL(blob);
+          const w = new OrigWorker(blobUrl, options);
+          setTimeout(function () { URL.revokeObjectURL(blobUrl); }, 10000);
+          return w;
+        } catch (_) {
+          return new OrigWorker(url, options);
+        }
+      };
+      WrappedWorker.prototype = OrigWorker.prototype;
+      hooked.add(WrappedWorker);
+      replaceMethod(window, "Worker", WrappedWorker);
+    }
+
+    if (typeof window.SharedWorker !== "undefined") {
+      const OrigSharedWorker = window.SharedWorker;
+      const cache = new Map();
+      const WrappedSharedWorker = function (url, options) {
+        try {
+          const abs = new URL(url, location.href).href;
+          let blobUrl = cache.get(abs);
+          if (!blobUrl) {
+            const boot = makeWorkerBootstrap();
+            const loader = "try{importScripts(" + JSON.stringify(abs) + ");}catch(e){console.error(e);}";
+            const blob = new Blob([boot + loader], { type: "application/javascript" });
+            blobUrl = URL.createObjectURL(blob);
+            cache.set(abs, blobUrl);
+          }
+          return new OrigSharedWorker(blobUrl, options);
+        } catch (_) {
+          return new OrigSharedWorker(url, options);
+        }
+      };
+      WrappedSharedWorker.prototype = OrigSharedWorker.prototype;
+      hooked.add(WrappedSharedWorker);
+      replaceMethod(window, "SharedWorker", WrappedSharedWorker);
     }
   }
 
-  const pageScript = `(${installSpoof.toString()})(${JSON.stringify(profile)});`;
+  // ── Sync inject ASAP (tanpa await) ──
+  const initialProfile = Object.assign({}, FALLBACK_PROFILE);
+  const pageScript =
+    "(" + installSpoof.toString() + ")(" + JSON.stringify(initialProfile) + ");";
 
   try {
     const script = document.createElement("script");
@@ -324,7 +368,35 @@
         pageWindow.eval(pageScript);
       }
     } catch (e2) {
-      console.error("Antidetect: gagal injeksi spoof", e2);
+      console.error("Antidetect: gagal injeksi spoof awal", e2);
     }
   }
+
+  // ── Async ambil profil asli lalu update objek PROFILE di page world ──
+  (async function () {
+    async function getProfile() {
+      for (let i = 0; i < 10; i++) {
+        try {
+          const res = await browser.storage.local.get("fp");
+          if (res && res.fp) return res.fp;
+        } catch (_) {}
+        try {
+          const p = await browser.runtime.sendMessage({ type: "GET_PROFILE" });
+          if (p) return p;
+        } catch (_) {}
+        await new Promise(function (r) { setTimeout(r, 50); });
+      }
+      return null;
+    }
+
+    const p = await getProfile();
+    if (!p) return;
+
+    try {
+      const pageWin = window.wrappedJSObject;
+      if (pageWin && typeof pageWin.__adUpdateProfile === "function") {
+        pageWin.__adUpdateProfile(JSON.stringify(p));
+      }
+    } catch (_) {}
+  })();
 })();

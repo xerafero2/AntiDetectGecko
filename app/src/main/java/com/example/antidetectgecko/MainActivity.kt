@@ -11,6 +11,7 @@ import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.WebExtension
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -34,8 +35,14 @@ class MainActivity : AppCompatActivity() {
         currentProfile = profileManager.loadOrCreate()
         updateProfileLabel()
 
+        // Tulis pref engine agar UA di semua scope (termasuk Worker/SharedWorker)
+        // sinkron dengan profil. Semua profil memakai versi engine 135 / Android 14,
+        // jadi tidak perlu restart runtime saat tombol Acak ditekan.
+        val prefsFile = writeGeckoPrefs()
+
         val runtimeSettings = GeckoRuntimeSettings.Builder()
             .aboutConfigEnabled(false)
+            .configFilePath(prefsFile)
             .build()
         runtime = GeckoRuntime.create(applicationContext, runtimeSettings)
 
@@ -54,6 +61,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         installExtensionAndStart()
+    }
+
+    private fun writeGeckoPrefs(): File {
+        val file = File(filesDir, "gecko_prefs.js")
+        // general.useragent.override berlaku untuk main page, Worker, SharedWorker,
+        // ServiceWorker, dan header HTTP.
+        val ua = "Mozilla/5.0 (Android 14; Mobile; rv:135.0) Gecko/135.0 Firefox/135.0"
+        file.writeText(
+            "user_pref(\"general.useragent.override\", \"$ua\");\n"
+        )
+        return file
     }
 
     private fun installExtensionAndStart() {
